@@ -131,6 +131,9 @@ env:
 jobs:
   build:
     runs-on: ubuntu-22.04
+    # 发正式版 Release 需要写权限
+    permissions:
+      contents: write
     steps:
       # ============ 0. 检出本仓库 (含 patches/ 下的 SUSFS patch) ============
       - name: 检出仓库
@@ -632,6 +635,12 @@ jobs:
           ./scripts/config -d DEBUG_FS -d PAGE_OWNER
           # 开启 Re:Kernel (binder/signal 卡顿优化; Kconfig default y, 显式写防上游改默认)
           ./scripts/config -e REKERNEL
+          # NFQUEUE/NLOG 携带 conntrack 元数据 (CONFIG_NETFILTER_NETLINK_GLUE_CT):
+          #   AD_Killer_By_NFQUEUE 等用户态去广告模块需要
+          #   它拿到 NFQA_CT 属性才能做 TCP DNS 阻断 / TLS-HTTP 分类;
+          #   不开则它降级为独立 CTNETLINK socket 打 mark (功能可用, 每包多一次 syscall)。
+          #   依赖: NETFILTER_NETLINK_QUEUE=y && NF_CT_NETLINK=y (两项均已开)
+          ./scripts/config -e NETFILTER_NETLINK_GLUE_CT
           # 开启 ReSukiSU + SUSFS 全部 9 个子开关
           ./scripts/config -e KSU -e KALLSYMS -e KALLSYMS_ALL \
             -e KSU_SUSFS \
@@ -657,7 +666,7 @@ jobs:
           make LLVM=1 ARCH=arm64 \
             KCFLAGS='-I. -Idrivers/usb/typec/tcpc -DKSU_COMPAT_HAS_SELINUX_STATE' olddefconfig
           echo "--- 配置验证 ---"
-          grep -E "CONFIG_KSU|CONFIG_KALLSYMS|CONFIG_KSU_SUSFS|CONFIG_REKERNEL|CONFIG_LOCALVERSION|CONFIG_DEBUG_FS|CONFIG_PAGE_OWNER|CONFIG_MODVERSIONS" .config \
+          grep -E "CONFIG_KSU|CONFIG_KALLSYMS|CONFIG_KSU_SUSFS|CONFIG_REKERNEL|CONFIG_LOCALVERSION|CONFIG_DEBUG_FS|CONFIG_PAGE_OWNER|CONFIG_MODVERSIONS|CONFIG_NETFILTER_NETLINK_GLUE_CT" .config \
             || echo "!! 未找到 KSU/SUSFS 配置，请检查 ReSukiSU 集成是否成功"
           echo "--- LTO/CFI 验证 (本方案核心!) ---"
           grep -E "CONFIG_LTO|CONFIG_CFI|CONFIG_THINLTO|CONFIG_LD_IS_LLD|CONFIG_CC_IS_CLANG" .config
@@ -1022,16 +1031,75 @@ jobs:
           path: ~/.ccache
           key: ccache-oscarc-lto24-${{ github.event.inputs.kernel_branch }}-${{ github.run_id }}
 
-      - name: 上传产物
-        if: always()   # ★ 构建失败也要上传 diag/ (诊断 .symtypes) 供分析
-        uses: actions/upload-artifact@v4
-        with:
-          name: oscarc-sukisu-lto24-${{ steps.losresolve.outputs.LOS_DATE }}-new_boot
-          path: |
-            new_boot.img
-            SHA256SUMS.txt
-            kernel/arch/arm64/boot/Image
-            kernel/.config
-            kernel/Module.symvers
-            diag/*
-          if-no-files-found: warn
+      # ============ 7. 7z 最大压缩 + 发正式版 Release ============
+      - name: 安装 7z
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq p7zip-full
+          7z | head -3
+
+      - name: 7z 最大压缩产物
+        id: pack
+        run: |
+          set -e
+          LOS_DATE="${{ steps.losresolve.outputs.LOS_DATE }}"
+          ASSET="oscarc-sukisu-lto24-${LOS_DATE}-new_boot.7z"
+          echo "=== 压缩前 ==="
+          ls -la new_boot.img SHA256SUMS.txt
+          # -mx=9 最大压缩; -m0=lzma2 + -mfb=273 + -md=128m 为极限参数组合
+          # boot.img 前 ~45MB 是 kernel+ramdisk, 后 ~115MB 是零填充, lzma2 对零填充几乎零成本
+          7z a -t7z -m0=lzma2 -mx=9 -mfb=273 -md=128m -ms=on -mmt=on \
+            "$ASSET" new_boot.img SHA256SUMS.txt | tail -22
+          echo "=== 压缩后 ==="
+          ls -la "$ASSET"
+          python3 -c "import os;a=os.path.getsize('new_boot.img');b=os.path.getsize('$ASSET');print(f'压缩率: {a/1048576:.1f}MB -> {b/1048576:.1f}MB ({b/a*100:.1f}%)')"
+          sha256sum "$ASSET" > "${ASSET}.sha256"
+          cat "${ASSET}.sha256"
+          echo "ASSET=$ASSET" >> "$GITHUB_OUTPUT"
+          echo "ASSET_SHA=$(cut -d' ' -f1 "${ASSET}.sha256")" >> "$GITHUB_OUTPUT"
+
+      - name: 发布正式版 Release
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          LOS_DATE="${{ steps.losresolve.outputs.LOS_DATE }}"
+          ASSET="${{ steps.pack.outputs.ASSET }}"
+          ASSET_SHA="${{ steps.pack.outputs.ASSET_SHA }}"
+          TAG="kernel-${LOS_DATE}-r${GITHUB_RUN_NUMBER}"
+          VERMAGIC="$(grep -m1 '^CONFIG_LOCALVERSION=' kernel/.config | sed 's/^CONFIG_LOCALVERSION="//;s/"$//')"
+          # 重跑同一个 run 时 run_number 不变, 先清掉旧 tag/release 避免 create 报错
+          gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
+          {
+            printf '%s\n' "## oscarc SukiSU LTO24 内核 (LineageOS 24.0)"
+            printf '%s\n' ""
+            printf '%s\n' "- 上游内核 commit: \`22bfaae83596ffb4984c3b6faa43c26f15e03059\` (20261110 nightly 起)"
+            printf '%s\n' "- vermagic: \`5.4.302-qgki-g22bfaae83596\`"
+            printf '%s\n' "- BakaSU(原 ReSukiSU): \`${{ github.event.inputs.resukisu_ref }}\`"
+            printf '%s\n' "- 自定义 LOCALVERSION: \`${VERMAGIC}\`"
+            printf '%s\n' "- CFI: \`${{ github.event.inputs.enable_cfi }}\`"
+            printf '%s\n' ""
+            printf '%s\n' "### 本版配置变更"
+            printf '%s\n' "- **新增 \`CONFIG_NETFILTER_NETLINK_GLUE_CT=y\`** —— NFQUEUE 可携带 conntrack 元数据,"
+            printf '%s\n' "  AD_Killer_By_NFQUEUE 等用户态去广告模块不再降级走独立 CTNETLINK socket。"
+            printf '%s\n' ""
+            printf '%s\n' "### 刷入"
+            printf '%s\n' '```'
+            printf '%s\n' "7z x ${ASSET}"
+            printf '%s\n' "adb reboot bootloader"
+            printf '%s\n' "fastboot flash boot new_boot.img"
+            printf '%s\n' '```'
+            printf '%s\n' ""
+            printf '%s\n' "### 校验"
+            printf '%s\n' "- 压缩包 sha256: \`${ASSET_SHA}\`"
+            printf '%s\n' "- 包内 \`SHA256SUMS.txt\` 为 new_boot.img 的 sha256"
+            printf '%s\n' "- boot.img 已填充到 160MB 分区完整大小, header_version=3"
+          } > /tmp/notes.md
+          echo "----- release notes -----"
+          cat /tmp/notes.md
+          gh release create "$TAG" "$ASSET" "${ASSET}.sha256" \
+            --title "oscarc 内核 ${LOS_DATE} (run ${GITHUB_RUN_NUMBER})" \
+            --notes-file /tmp/notes.md \
+            --latest
+          echo "已发布: https://github.com/${{ github.repository }}/releases/tag/$TAG"
